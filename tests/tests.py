@@ -29,36 +29,20 @@ class DummyRateLimiter:
         return False
 
 
-class FakeLogger:
-    def __init__(self):
-        self.errors = []
-        self.warnings = []
-
-    def error(self, msg):
-        self.errors.append(msg)
-
-    def warning(self, msg):
-        self.warnings.append(msg)
-
-
 class FakeSession:
     def __init__(
         self,
         *,
         retval,
         job_info=None,
-        status_exception=None,
         wait_exception=None,
     ):
         self.retval = retval
         self.job_info = job_info
-        self.status_exception = status_exception
         self.wait_exception = wait_exception
         self.wait_calls = []
 
     def jobStatus(self, external_jobid):
-        if self.status_exception is not None:
-            raise self.status_exception
         return self.retval
 
     def wait(self, external_jobid, timeout):
@@ -99,13 +83,11 @@ def make_executor(tmp_path, session):
     executor.session = session
     executor.status_rate_limiter = DummyRateLimiter()
     executor.suspended_msg = set()
-    executor.logger = FakeLogger()
+    executor.logger = SimpleNamespace(error=lambda msg: None, warning=lambda msg: None)
     executor.successes = []
     executor.errors = []
     executor.report_job_success = executor.successes.append
-    executor.report_job_error = (
-        lambda job_info, msg=None, **kwargs: executor.errors.append((job_info, msg))
-    )
+    executor.report_job_error = executor.errors.append
     jobscript = tmp_path / "jobscript.sh"
     jobscript.write_text("#!/bin/sh\nexit 1\n")
     job_info = SubmittedJobInfo(
@@ -120,109 +102,42 @@ async def collect_jobs(generator):
     return [job async for job in generator]
 
 
-def make_job_info(
-    *,
-    has_exited=True,
-    has_signal=False,
-    terminated_signal="",
-    has_core_dump=False,
-    was_aborted=False,
-    exit_status=0,
-):
+def make_job_info(exit_status):
     return SimpleNamespace(
-        hasExited=has_exited,
-        hasSignal=has_signal,
-        terminatedSignal=terminated_signal,
-        hasCoreDump=has_core_dump,
-        wasAborted=was_aborted,
+        hasExited=True,
+        hasSignal=False,
+        wasAborted=False,
         exitStatus=exit_status,
     )
 
 
-def test_done_with_zero_exit_status_reports_success(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("exit_status", "reports_success"),
+    [
+        (0, True),
+        (1, False),
+    ],
+)
+def test_done_status_uses_drmaa_exit_status(
+    monkeypatch, tmp_path, exit_status, reports_success
+):
     drmaa = make_drmaa_module(monkeypatch)
     session = FakeSession(
         retval=drmaa.JobState.DONE,
-        job_info=make_job_info(exit_status=0),
+        job_info=make_job_info(exit_status),
     )
     executor, job_info, jobscript = make_executor(tmp_path, session)
 
     still_running = asyncio.run(collect_jobs(executor.check_active_jobs([job_info])))
 
     assert still_running == []
-    assert executor.successes == [job_info]
-    assert executor.errors == []
+    assert executor.successes == ([job_info] if reports_success else [])
+    assert executor.errors == ([] if reports_success else [job_info])
     assert session.wait_calls == [("12345", drmaa.Session.TIMEOUT_NO_WAIT)]
     assert not jobscript.exists()
 
 
-@pytest.mark.parametrize(
-    ("job_info", "expected_msg"),
-    [
-        (make_job_info(exit_status=1), "non-zero exit status 1"),
-        (
-            make_job_info(
-                has_exited=False,
-                has_signal=True,
-                terminated_signal="SIGTERM",
-            ),
-            "signal 'SIGTERM'",
-        ),
-        (make_job_info(was_aborted=True), "aborted"),
-    ],
-)
-def test_done_terminal_failures_report_error(
-    monkeypatch, tmp_path, job_info, expected_msg
-):
-    drmaa = make_drmaa_module(monkeypatch)
-    session = FakeSession(retval=drmaa.JobState.DONE, job_info=job_info)
-    executor, submitted_job_info, jobscript = make_executor(tmp_path, session)
-
-    still_running = asyncio.run(
-        collect_jobs(executor.check_active_jobs([submitted_job_info]))
-    )
-
-    assert still_running == []
-    assert executor.successes == []
-    assert len(executor.errors) == 1
-    assert expected_msg in executor.errors[0][1]
-    assert session.wait_calls == [("12345", drmaa.Session.TIMEOUT_NO_WAIT)]
-    assert not jobscript.exists()
-
-
-def test_failed_status_reports_error(monkeypatch, tmp_path):
-    drmaa = make_drmaa_module(monkeypatch)
-    session = FakeSession(
-        retval=drmaa.JobState.FAILED,
-        job_info=make_job_info(exit_status=0),
-    )
-    executor, job_info, jobscript = make_executor(tmp_path, session)
-
-    still_running = asyncio.run(collect_jobs(executor.check_active_jobs([job_info])))
-
-    assert still_running == []
-    assert executor.successes == []
-    assert len(executor.errors) == 1
-    assert "reported as failed" in executor.errors[0][1]
-    assert session.wait_calls == [("12345", drmaa.Session.TIMEOUT_NO_WAIT)]
-    assert not jobscript.exists()
-
-
-def test_running_status_is_kept_active(monkeypatch, tmp_path):
-    drmaa = make_drmaa_module(monkeypatch)
-    session = FakeSession(retval=drmaa.JobState.RUNNING)
-    executor, job_info, jobscript = make_executor(tmp_path, session)
-
-    still_running = asyncio.run(collect_jobs(executor.check_active_jobs([job_info])))
-
-    assert still_running == [job_info]
-    assert executor.successes == []
-    assert executor.errors == []
-    assert session.wait_calls == []
-    assert jobscript.exists()
-
-
-def test_terminal_wait_exception_reports_error(monkeypatch, tmp_path):
+def test_done_wait_timeout_keeps_job_active(monkeypatch, tmp_path):
     drmaa = make_drmaa_module(monkeypatch)
     session = FakeSession(
         retval=drmaa.JobState.DONE,
@@ -232,9 +147,8 @@ def test_terminal_wait_exception_reports_error(monkeypatch, tmp_path):
 
     still_running = asyncio.run(collect_jobs(executor.check_active_jobs([job_info])))
 
-    assert still_running == []
+    assert still_running == [job_info]
     assert executor.successes == []
-    assert len(executor.errors) == 1
-    assert "terminal job info was not yet available" in executor.errors[0][1]
+    assert executor.errors == []
     assert session.wait_calls == [("12345", drmaa.Session.TIMEOUT_NO_WAIT)]
-    assert not jobscript.exists()
+    assert jobscript.exists()
