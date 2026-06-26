@@ -167,15 +167,13 @@ class Executor(RemoteExecutor):
                     continue
                 except (drmaa.InternalException, Exception) as e:
                     self.logger.error(f"DRMAA Error: {e}")
-                    os.remove(jobscript)
+                    self._remove_jobscript(jobscript)
                     self.report_job_error(active_job)
                     continue
-                if retval == drmaa.JobState.DONE:
-                    os.remove(jobscript)
-                    self.report_job_success(active_job)
-                elif retval == drmaa.JobState.FAILED:
-                    os.remove(jobscript)
-                    self.report_job_error(active_job)
+                if retval in (drmaa.JobState.DONE, drmaa.JobState.FAILED):
+                    self._remove_jobscript(jobscript)
+                    self._handle_terminal_job(active_job, retval, drmaa)
+                    continue
                 else:
                     # still running
                     yield active_job
@@ -199,6 +197,65 @@ class Executor(RemoteExecutor):
                         except KeyError:
                             # there was nothing to remove
                             pass
+
+    def _handle_terminal_job(self, active_job: SubmittedJobInfo, retval, drmaa) -> None:
+        try:
+            job_info = self.session.wait(
+                active_job.external_jobid, drmaa.Session.TIMEOUT_NO_WAIT
+            )
+        except drmaa.ExitTimeoutException as e:
+            msg = (
+                "Job reached terminal DRMAA state "
+                f"{retval!r}, but terminal job info was not yet available: {e}"
+            )
+            self.logger.error(msg)
+            self.report_job_error(active_job, msg=msg)
+            return
+        except (drmaa.InternalException, Exception) as e:
+            msg = f"DRMAA Error while retrieving terminal job info: {e}"
+            self.logger.error(msg)
+            self.report_job_error(active_job, msg=msg)
+            return
+
+        if self._job_info_indicates_success(job_info, retval, drmaa):
+            self.report_job_success(active_job)
+        else:
+            self.report_job_error(
+                active_job,
+                msg=self._job_info_failure_message(job_info, retval, drmaa),
+            )
+
+    @staticmethod
+    def _job_info_indicates_success(job_info, retval, drmaa) -> bool:
+        return (
+            retval == drmaa.JobState.DONE
+            and job_info.hasExited
+            and not job_info.wasAborted
+            and not job_info.hasSignal
+            and job_info.exitStatus == 0
+        )
+
+    @staticmethod
+    def _job_info_failure_message(job_info, retval, drmaa) -> str:
+        if job_info.wasAborted:
+            return "Job was aborted by the DRMAA backend."
+        if job_info.hasSignal:
+            msg = f"Job terminated due to signal {job_info.terminatedSignal!r}."
+            if job_info.hasCoreDump:
+                msg += " A core dump was produced."
+            return msg
+        if job_info.hasExited and job_info.exitStatus != 0:
+            return f"Job exited with non-zero exit status {job_info.exitStatus}."
+        if retval == drmaa.JobState.FAILED:
+            return "Job was reported as failed by the DRMAA backend."
+        return f"Job reached terminal DRMAA state {retval!r} without a successful exit."
+
+    @staticmethod
+    def _remove_jobscript(jobscript: str) -> None:
+        try:
+            os.remove(jobscript)
+        except FileNotFoundError:
+            pass
 
     def cancel_jobs(self, active_jobs: List[SubmittedJobInfo]):
         # Cancel all active jobs.
